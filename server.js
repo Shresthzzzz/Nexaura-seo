@@ -59,7 +59,7 @@ async function auditMessage(message) {
     let stderr = "";
     let commandError;
     try {
-      ({ stdout, stderr } = await execFileAsync("opencode", ["run", prompt], {
+      ({ stdout, stderr } = await execFileAsync("opencode", ["run", "--standalone", "--model", "openai/gpt-6.1-sol#medium", prompt], {
         cwd: process.cwd(),
         env: process.env,
         timeout: 300000,
