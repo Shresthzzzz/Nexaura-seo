@@ -9,9 +9,15 @@ const execFileAsync = promisify(execFile);
 const app = express();
 const port = Number(process.env.PORT || 3000);
 const token = process.env.TELEGRAM_BOT_TOKEN;
-const allowedTelegramId = Number(process.env.ALLOWED_TELEGRAM_ID);
+const allowedIds = new Set(
+  (process.env.ALLOWED_TELEGRAM_ID || "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean),
+);
 const telegramApi = token ? `https://api.telegram.org/bot${token}` : "";
 const urlPattern = /https?:\/\/[^\s<>"'`]+/i;
+const ansiPattern = /\x1B(?:\[[0-?]*[ -\/]*[@-~]|\][^\x07]*(?:\x07|\x1B\\))/g;
 
 app.disable("x-powered-by");
 app.use(express.json({ limit: "256kb", type: "application/json" }));
@@ -19,7 +25,9 @@ app.use(express.json({ limit: "256kb", type: "application/json" }));
 async function telegramCall(method, fields, file) {
   if (!telegramApi) throw new Error("TELEGRAM_BOT_TOKEN is not configured.");
   const form = new FormData();
-  for (const [key, value] of Object.entries(fields)) form.append(key, String(value));
+  for (const [key, value] of Object.entries(fields)) {
+    form.append(key, value && typeof value === "object" ? JSON.stringify(value) : String(value));
+  }
   if (file) {
     const bytes = await readFile(file.path);
     form.append("document", new Blob([bytes], { type: "text/html" }), file.name);
@@ -33,7 +41,36 @@ async function telegramCall(method, fields, file) {
 }
 
 async function sendMessage(chatId, text) {
-  return telegramCall("sendMessage", { chat_id: chatId, text });
+  return telegramCall("sendMessage", {
+    chat_id: chatId,
+    text,
+    link_preview_options: { is_disabled: true },
+  });
+}
+
+function extractTextOutput(stdout) {
+  let lastText = "";
+  for (const line of String(stdout || "").split(/\r?\n/)) {
+    try {
+      const event = JSON.parse(line);
+      if (event?.type === "text" && typeof event.part?.text === "string") lastText = event.part.text;
+    } catch {
+      // OpenCode may include non-JSON lines. Keep parsing the remaining JSONL events.
+    }
+  }
+  return lastText || String(stdout || "").trim();
+}
+
+function cleanTelegramCaption(value, limit = 1000) {
+  const cleaned = String(value || "")
+    .replace(ansiPattern, "")
+    .replace(/\[([^\]]+)\]\((?:[^()]|\([^)]*\))*\)/g, "$1")
+    .replace(/\*\*/g, "")
+    .split(/\r?\n/)
+    .filter((line) => !line.includes("/tmp/"))
+    .join("\n")
+    .trim();
+  return cleaned.slice(0, limit).trim();
 }
 
 function messageOutput(stdout, stderr, error) {
@@ -54,12 +91,12 @@ async function auditMessage(message) {
   const outFile = path.join(tempDirectory, "report.html");
   try {
     await sendMessage(chatId, `🔍 NEXAURA is auditing ${url}... This usually takes 1–3 minutes.`);
-    const prompt = `Use the NEXAURA SEO Auditor skill to audit ${url} and save the self-contained HTML report to ${outFile}.`;
+    const prompt = `Use the NEXAURA SEO Auditor skill to audit ${url} and save the self-contained HTML report to ${outFile}. Run the bundled script silently and reply ONLY with the plain-text summary (no Markdown, no progress narration, no file paths or links).`;
     let stdout = "";
     let stderr = "";
     let commandError;
     try {
-      ({ stdout, stderr } = await execFileAsync("opencode", ["run", "--standalone", "--model", "openai/gpt-6.1-sol#medium", prompt], {
+      ({ stdout, stderr } = await execFileAsync("opencode", ["run", "--standalone", "--model", "openai/gpt-6.1-sol#medium", "--format", "json", prompt], {
         cwd: process.cwd(),
         env: process.env,
         timeout: 300000,
@@ -75,7 +112,7 @@ async function auditMessage(message) {
     try {
       const reportStat = await stat(outFile);
       if (reportStat.isFile() && reportStat.size > 0) {
-        const caption = (stdout.trim() || "NEXAURA SEO Audit report is ready.").slice(0, 1000);
+        const caption = cleanTelegramCaption(extractTextOutput(stdout)) || "NEXAURA SEO Audit report is ready.";
         await telegramCall("sendDocument", { chat_id: chatId, caption }, {
           path: outFile,
           name: "nexaura-seo-audit.html",
@@ -112,12 +149,12 @@ app.post("/webhook", (request, response) => {
 
   const message = request.body?.message;
   if (!message || typeof message.text !== "string") return;
-  if (!Number.isFinite(allowedTelegramId) || message.from?.id !== allowedTelegramId) return;
+  if (!message.from?.id || allowedIds.size === 0 || !allowedIds.has(String(message.from.id))) return;
   void auditMessage(message).catch((error) => console.error("Webhook handler failed:", error));
 });
 
 app.listen(port, "0.0.0.0", () => {
   console.log(`NEXAURA SEO Telegram webhook listening on port ${port}`);
   if (!token) console.error("TELEGRAM_BOT_TOKEN is not configured.");
-  if (!Number.isFinite(allowedTelegramId)) console.error("ALLOWED_TELEGRAM_ID is not configured as a number.");
+  if (allowedIds.size === 0) console.error("ALLOWED_TELEGRAM_ID is empty. All Telegram messages will be rejected.");
 });

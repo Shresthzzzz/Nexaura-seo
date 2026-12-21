@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import html
 import ipaddress
 import json
+import mimetypes
 import os
 import re
 import socket
@@ -98,15 +100,17 @@ def fetch(url: str, deadline: float, timeout: float = 10) -> dict:
         parsed = urlparse(current)
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         with pinned_dns(parsed.hostname or "", port):
-            response = requests.get(
-                current,
-                headers={"User-Agent": UA, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5"},
-                timeout=min(timeout, max(1, deadline - time.monotonic())),
-                allow_redirects=False,
-                stream=True,
-                trust_env=False,
-            )
+            session = requests.Session()
+            session.trust_env = False
+            response = None
             try:
+                response = session.get(
+                    current,
+                    headers={"User-Agent": UA, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5"},
+                    timeout=min(timeout, max(1, deadline - time.monotonic())),
+                    allow_redirects=False,
+                    stream=True,
+                )
                 status = response.status_code
                 location = response.headers.get("Location")
                 if status in {301, 302, 303, 307, 308} and location:
@@ -127,7 +131,9 @@ def fetch(url: str, deadline: float, timeout: float = 10) -> dict:
                 body = b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
                 return {"url": current, "status": status, "headers": dict(response.headers), "body": body, "truncated": size > MAX_BYTES, "redirects": chain}
             finally:
-                response.close()
+                if response is not None:
+                    response.close()
+                session.close()
     raise ValueError("Too many redirects.")
 
 
@@ -236,6 +242,16 @@ def category_scores(findings: list[dict]) -> dict[str, int]:
     return result
 
 
+def logo_data_uri() -> tuple[str, str]:
+    logo_path = Path(__file__).resolve().parent.parent / "assets" / "nexaura-logo.png"
+    if not logo_path.is_file():
+        return "", ""
+    mime_type, _ = mimetypes.guess_type(logo_path.name)
+    mime_type = mime_type or "application/octet-stream"
+    encoded = base64.b64encode(logo_path.read_bytes()).decode("ascii")
+    return mime_type, f"data:{mime_type};base64,{encoded}"
+
+
 def build_report(url: str, pages: list[dict], findings: list[dict], robots: dict, sitemap: dict, ai: dict, error: str = "") -> tuple[str, int]:
     scores = category_scores(findings)
     score = round(sum(scores.values()) / max(1, len(scores)))
@@ -248,15 +264,18 @@ def build_report(url: str, pages: list[dict], findings: list[dict], robots: dict
     page_rows = "".join(f'<tr><td><a href="{esc(page["url"], quote=True)}">{esc(page["url"])}</a></td><td>{page["status"]}</td><td>{esc(page["title"] or "(no title)")}</td><td>{page["word_count"]}</td></tr>' for page in pages)
     robots_text = robots.get("text", "")
     ai_policy = "No explicit AI crawler disallow rule detected in the fetched robots.txt." if robots_text else "AI crawler access could not be assessed because robots.txt was unavailable."
-    body = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NEXAURA SEO Audit · {esc(url)}</title><style>
-:root{{color-scheme:light;--ink:#14213d;--muted:#526078;--line:#dbe2ec;--paper:#f4f7fb;--blue:#3157d5}}*{{box-sizing:border-box}}body{{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif}}main{{max-width:1050px;margin:auto;padding:28px 20px 56px}}header{{background:#122442;color:white;border-radius:18px;padding:28px}}header h1{{margin:0;font-size:clamp(28px,4vw,42px)}}header p{{color:#dce6fb;overflow-wrap:anywhere}}.score{{font-size:54px;font-weight:800;margin:4px 0}}section{{background:white;border:1px solid var(--line);border-radius:14px;padding:20px;margin-top:18px;overflow:auto}}h2{{margin-top:0}}table{{border-collapse:collapse;width:100%;text-align:left}}th,td{{padding:9px;border-bottom:1px solid var(--line);vertical-align:top}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}}.finding{{border:1px solid var(--line);border-left:5px solid #7990b2;border-radius:10px;padding:12px;overflow-wrap:anywhere}}.finding h3{{margin:5px 0}}.finding p{{margin:4px 0}}.critical{{border-left-color:#b42318}}.high{{border-left-color:#d15a1b}}.medium{{border-left-color:#c39200}}.low{{border-left-color:#52816a}}small,.muted{{color:var(--muted)}}footer{{text-align:center;padding:24px;color:var(--muted)}}a{{color:#2147b7}}.notice{{padding:12px;background:#fff7df;border-radius:8px}}@media print{{body{{background:white}}section,header{{break-inside:avoid}}}}
-</style><main><header><h1>NEXAURA SEO Audit</h1><p>Author: NEXAURA · Static HTML audit · {esc(url)}</p><div class="score">{score}<span style="font-size:18px"> / 100</span></div><p>Checked {len(pages)} of at most {MAX_PAGES} pages. Static checks only. JavaScript-rendered content and field performance are not measured.</p></header>
+    logo_mime, logo_uri = logo_data_uri()
+    favicon = f'<link rel="icon" type="{esc(logo_mime, quote=True)}" href="{logo_uri}" />' if logo_uri else ""
+    logo_markup = f'<img class="brand-logo" src="{logo_uri}" alt="NEXAURA" />' if logo_uri else ""
+    body = f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{favicon}<title>NEXAURA SEO Audit · {esc(url)}</title><style>
+:root{{color-scheme:light;--ink:#14213d;--muted:#526078;--line:#dbe2ec;--paper:#f4f7fb;--blue:#3157d5}}*{{box-sizing:border-box}}body{{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 system-ui,-apple-system,Segoe UI,sans-serif}}main{{max-width:1050px;margin:auto;padding:28px 20px 56px}}header{{background:#122442;color:white;border-radius:18px;padding:28px}}.report-brand{{display:flex;align-items:center;gap:12px;min-width:0}}.brand-logo{{height:36px;width:auto;max-width:160px;object-fit:contain;flex:0 0 auto}}header h1{{margin:0;font-size:clamp(28px,4vw,42px)}}header p{{color:#dce6fb;overflow-wrap:anywhere}}.score{{font-size:54px;font-weight:800;margin:4px 0}}section{{background:white;border:1px solid var(--line);border-radius:14px;padding:20px;margin-top:18px;overflow:auto}}h2{{margin-top:0}}table{{border-collapse:collapse;width:100%;text-align:left}}th,td{{padding:9px;border-bottom:1px solid var(--line);vertical-align:top}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}}.finding{{border:1px solid var(--line);border-left:5px solid #7990b2;border-radius:10px;padding:12px;overflow-wrap:anywhere}}.finding h3{{margin:5px 0}}.finding p{{margin:4px 0}}.critical{{border-left-color:#b42318}}.high{{border-left-color:#d15a1b}}.medium{{border-left-color:#c39200}}.low{{border-left-color:#52816a}}small,.muted{{color:var(--muted)}}footer{{text-align:center;padding:24px;color:var(--muted)}}a{{color:#2147b7}}.notice{{padding:12px;background:#fff7df;border-radius:8px}}@media print{{body{{background:white}}section,header{{break-inside:avoid}}}}
+</style></head><body><main><header><div class="report-brand">{logo_markup}<h1>NEXAURA SEO Audit</h1></div><p>Author: NEXAURA · Static HTML audit · {esc(url)}</p><div class="score">{score}<span style="font-size:18px"> / 100</span></div><p>Checked {len(pages)} of at most {MAX_PAGES} pages. Static checks only. JavaScript-rendered content and field performance are not measured.</p></header>
 <section><h2>Score by area</h2><table>{score_rows}</table></section>
 <section><h2>Prioritized fixes</h2>{f'<p class="notice">{esc(error)}</p>' if error else ''}<div class="grid">{cards}</div></section>
 <section><h2>Crawl coverage</h2><table><thead><tr><th>URL</th><th>HTTP</th><th>Title</th><th>Words</th></tr></thead><tbody>{page_rows}</tbody></table></section>
 <section><h2>Robots and sitemap</h2><p>robots.txt: {esc(str(robots.get("status", "unknown")))}</p><p>Declared sitemap URLs: {esc(", ".join(robots.get("sitemaps", [])) or "none detected")}</p><p>Primary sitemap: {esc(str(sitemap.get("status", "not checked")))}{f' · {sitemap.get("url", "")}' if sitemap.get("url") else ''}</p></section>
 <section><h2>AI search readiness</h2><p>{esc(ai_policy)}</p><p>llms.txt: {esc(ai.get("llms", "not checked"))}</p><p>AI crawler robots signals are observations only. A robots allow rule does not guarantee crawling or citations.</p></section>
-<section><h2>Method and limits</h2><p>Scores summarize bounded static checks. They are not Google rankings, PageSpeed results, or field Core Web Vitals. Findings should be reviewed in context before implementation.</p></section><footer>NEXAURA SEO Audit · Author: NEXAURA</footer></main></html>'''
+<section><h2>Method and limits</h2><p>Scores summarize bounded static checks. They are not Google rankings, PageSpeed results, or field Core Web Vitals. Findings should be reviewed in context before implementation.</p></section><footer>NEXAURA SEO Audit · Author: NEXAURA</footer></main></body></html>'''
     return body, score
 
 
@@ -331,10 +350,9 @@ def run(url: str, output: Path) -> str:
     output.write_text(body, encoding="utf-8")
     top = sorted(findings, key=lambda item: ({"Critical": 0, "High": 1, "Medium": 2, "Low": 3}.get(item["severity"], 4), item["title"]))[:5]
     if error and not pages:
-        summary = f"NEXAURA SEO Audit · failed: {error} · Report: {output}"
+        summary = f"NEXAURA SEO Audit · failed: {error}"
     else:
         summary = f"NEXAURA SEO Audit · score {score}/100 · {len(pages)} pages · " + " | ".join(f'{item["severity"]}: {item["title"]}' for item in top)
-        summary += f" · HTML: {output}"
     return summary[:790]
 
 
