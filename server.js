@@ -1,219 +1,203 @@
+import { randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import express from "express";
+import { makeCallbackData, normalizePublicUrl, parseAllowedIds } from "./bot-utils.js";
 
 const execFileAsync = promisify(execFile);
 const app = express();
 const port = Number(process.env.PORT || 3000);
 const token = process.env.TELEGRAM_BOT_TOKEN;
-const allowedIds = new Set(
-  (process.env.ALLOWED_TELEGRAM_ID || "")
-    .split(",")
-    .map((value) => value.trim())
-    .filter(Boolean),
-);
+const allowedIds = parseAllowedIds(process.env.ALLOWED_TELEGRAM_ID);
 const telegramApi = token ? `https://api.telegram.org/bot${token}` : "";
 const urlPattern = /https?:\/\/[^\s<>"'`]+/i;
 const ansiPattern = /\x1B(?:\[[0-?]*[ -\/]*[@-~]|\][^\x07]*(?:\x07|\x1B\\))/g;
+const pending = new Map();
+const activeChats = new Set();
+let activeCount = 0;
+const PENDING_TTL = 30 * 60 * 1000;
 
 app.disable("x-powered-by");
 app.use(express.json({ limit: "256kb", type: "application/json" }));
 
 async function telegramCall(method, fields, file) {
-  if (!telegramApi) throw new Error("TELEGRAM_BOT_TOKEN is not configured.");
+  if (!telegramApi) throw new Error("Telegram bot token is not configured.");
   const form = new FormData();
-  for (const [key, value] of Object.entries(fields)) {
-    form.append(key, value && typeof value === "object" ? JSON.stringify(value) : String(value));
-  }
+  for (const [key, value] of Object.entries(fields)) form.append(key, value && typeof value === "object" ? JSON.stringify(value) : String(value));
   if (file) {
     const bytes = await readFile(file.path);
-    form.append("document", new Blob([bytes], { type: "text/html" }), file.name);
+    form.append("document", new Blob([bytes], { type: file.mime || "text/plain" }), file.name);
   }
   const response = await fetch(`${telegramApi}/${method}`, { method: "POST", body: form });
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok || !payload.ok) {
-    throw new Error(payload.description || `Telegram ${method} failed with HTTP ${response.status}.`);
-  }
+  if (!response.ok || !payload.ok) throw new Error(payload.description || `Telegram ${method} failed with HTTP ${response.status}.`);
   return payload;
 }
 
-async function sendMessage(chatId, text) {
-  return telegramCall("sendMessage", {
-    chat_id: chatId,
-    text,
-    link_preview_options: { is_disabled: true },
-  });
+async function sendMessage(chatId, text, extra = {}) {
+  return telegramCall("sendMessage", { chat_id: chatId, text, link_preview_options: { is_disabled: true }, ...extra });
+}
+
+function cleanCaption(value, limit = 1000) {
+  const plain = String(value || "")
+    .replace(ansiPattern, "")
+    .replace(/\[([^\]]+)\]\((?:[^()]|\([^)]*\))*\)/g, "$1")
+    .split(/\r?\n/)
+    .filter((line) => !line.includes("/tmp/"))
+    .map((line) => line.replace(/^\s{0,3}#{1,6}\s+/, "").replace(/^\s*>\s?/, "").replace(/^\s*(?:[-+*]|\d+[.)])\s+/, "").replace(/\*\*|__|~~|[*_~`#]/g, "").trim())
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+  return Array.from(plain).slice(0, limit).join("").trim();
 }
 
 function extractTextOutput(stdout) {
-  let lastText = "";
+  let last = "";
   for (const line of String(stdout || "").split(/\r?\n/)) {
     try {
       const event = JSON.parse(line);
-      if (event?.type === "text" && typeof event.part?.text === "string") lastText = event.part.text;
-    } catch {
-      // OpenCode may include non-JSON lines. Keep parsing the remaining JSONL events.
-    }
+      if (event?.type === "text" && typeof event.part?.text === "string") last = event.part.text;
+    } catch { /* Ignore non-JSON lines. */ }
   }
-  return lastText || String(stdout || "").trim();
+  return last;
 }
 
-function cleanTelegramCaption(value, limit = 1000) {
-  const cleaned = String(value || "")
-    .replace(ansiPattern, "")
-    .replace(/\[([^\]]+)\]\((?:[^()]|\([^)]*\))*\)/g, "$1")
-    .replace(/\*\*/g, "")
-    .split(/\r?\n/)
-    .filter((line) => !line.includes("/tmp/"))
-    .join("\n")
-    .trim();
-  return cleaned.slice(0, limit).trim();
-}
-
-function lastJsonError(stdout, stderr) {
-  let selected = "";
-  for (const line of `${stdout || ""}\n${stderr || ""}`.split(/\r?\n/)) {
+function conciseError(error, stdout = "", stderr = "") {
+  const all = [error?.message, stderr, stdout].filter(Boolean).join("\n");
+  for (const line of all.split(/\r?\n/).reverse()) {
     try {
       const event = JSON.parse(line);
-      if (event?.type === "error" || event?.error || event?.status >= 400) {
-        const detail = event.error?.message || event.message || event.part?.text || (typeof event.error === "string" ? event.error : "");
-        const status = Number(event.status || event.error?.status || event.response?.status);
-        selected = status ? `HTTP ${status}${detail ? `: ${String(detail)}` : ""}` : String(detail || "OpenCode reported an error.");
-      }
-    } catch {
-      // Ignore plain lines while looking for structured OpenCode errors.
-    }
+      const status = event.status || event.error?.status || event.response?.status;
+      const detail = event.error?.message || event.message || event.error || "";
+      if (status) return `HTTP ${status}: ${String(detail || "Service temporarily unavailable").slice(0, 220)}`;
+      if (event.type === "error" || event.error) return String(detail || "Audit failed.").slice(0, 280);
+    } catch { /* Ignore non-JSON lines. */ }
   }
-  if (selected) return selected;
-  const plain = [stderr, stdout].filter(Boolean).join(" ").replace(ansiPattern, "").replace(/\s+/g, " ").trim();
-  const match = plain.match(/(?:HTTP\s*)?(\b5\d\d\b)\s*[: -]?\s*([^\n]{0,180})/i);
-  if (match) return `HTTP ${match[1]}: ${match[2].trim() || "Service temporarily unavailable"}`.slice(0, 300);
-  if (/free usage limit reached|usage limit/i.test(plain)) return "OpenCode usage limit reached. Direct audit also failed.";
-  return plain && !plain.trim().startsWith("{") ? plain.slice(0, 300) : "OpenCode and direct audit both failed. Please try again later.";
+  const status = all.match(/\b(4\d\d|5\d\d)\b/);
+  if (status) return `HTTP ${status[1]}: ${/503/.test(status[1]) ? "Service temporarily unavailable" : "Audit request failed"}`;
+  if (/usage limit/i.test(all)) return "Audit service usage limit reached. Please try again later.";
+  return "The audit could not be completed. Please try again later.";
 }
 
-function hasRelayFailure(stdout, stderr) {
-  const combined = `${stdout || ""}\n${stderr || ""}`;
-  const serviceErrors = combined.match(/"status"\s*:\s*503|\bHTTP\s*503\b/gi) || [];
-  return serviceErrors.length >= 2 || /free usage limit reached/i.test(combined);
+async function exists(file) {
+  try { const info = await stat(file); return info.isFile() && info.size > 0; } catch { return false; }
 }
 
-async function reportExists(outFile) {
-  try {
-    const reportStat = await stat(outFile);
-    return reportStat.isFile() && reportStat.size > 0;
-  } catch {
-    return false;
-  }
+function cleanupPending() {
+  const now = Date.now();
+  for (const [key, job] of pending) if (now - job.createdAt > PENDING_TTL) pending.delete(key);
 }
 
-async function auditMessage(message) {
-  const chatId = message.chat?.id;
-  const match = message.text.match(urlPattern);
-  if (!match) {
-    await sendMessage(chatId, "Please send a valid HTTP or HTTPS website URL to audit.");
+async function runAudit(job, mode) {
+  const { chatId, url } = job;
+  if (activeChats.has(String(chatId)) || activeCount >= 2) {
+    await sendMessage(chatId, "An audit is already running for this chat or the service is at capacity. Please wait and try again.");
     return;
   }
-
-  const url = match[0].replace(/[),.;!?]+$/, "");
-  const tempDirectory = await mkdtemp(path.join(tmpdir(), "audit-"));
-  const outFile = path.join(tempDirectory, "report.html");
+  activeChats.add(String(chatId)); activeCount += 1;
+  let tempDirectory;
   try {
-    await sendMessage(chatId, `🔍 NEXAURA is auditing ${url}... This usually takes 1–3 minutes.`);
-    const prompt = `Use the NEXAURA SEO Auditor skill to audit ${url} and save the self-contained HTML report to ${outFile}. Run the bundled script silently and reply ONLY with the plain-text summary (no Markdown, no progress narration, no file paths or links).`;
+    tempDirectory = await mkdtemp(path.join(tmpdir(), "audit-"));
+    const outFile = path.join(tempDirectory, "report.html");
+    const fixFile = path.join(tempDirectory, "seo-fix-prompt.txt");
+    const args = [".opencode/skills/seo/scripts/audit.py", url, "--mode", mode, "--output", outFile];
+    if (mode === "full_fix") args.push("--fix-prompt-out", fixFile);
     let stdout = "";
-    let stderr = "";
-    let commandError;
     try {
-      ({ stdout, stderr } = await execFileAsync("opencode", ["run", "--standalone", "--model", "openai/gpt-6.1-sol#medium", "--format", "json", prompt], {
-        cwd: process.cwd(),
-        env: process.env,
-        timeout: 110000,
-        maxBuffer: 2 * 1024 * 1024,
-        windowsHide: true,
-      }));
+      ({ stdout } = await execFileAsync("python3", args, { cwd: process.cwd(), env: process.env, timeout: mode === "quick" ? 120000 : 260000, maxBuffer: 8 * 1024 * 1024, windowsHide: true }));
     } catch (error) {
-      commandError = error;
-      stdout = typeof error.stdout === "string" ? error.stdout : "";
-      stderr = typeof error.stderr === "string" ? error.stderr : "";
+      throw new Error(conciseError(error, error.stdout || "", error.stderr || ""));
     }
-
-    const openCodeReportReady = !commandError && !hasRelayFailure(stdout, stderr) && await reportExists(outFile);
-    if (openCodeReportReady) {
-      const caption = cleanTelegramCaption(extractTextOutput(stdout)) || "NEXAURA SEO Audit report is ready.";
-      await telegramCall("sendDocument", { chat_id: chatId, caption }, {
-        path: outFile,
-        name: "nexaura-seo-audit.html",
-      });
-      return;
+    if (!(await exists(outFile))) throw new Error("The auditor did not produce an HTML report.");
+    let summary = cleanCaption(stdout) || "NEXAURA SEO audit report is ready.";
+    if (mode === "quick" && summary) {
+      try {
+        const prompt = `Write a plain-text executive summary in 2 to 4 sentences using only the verified findings below. Preserve the exact score, grade, mode, page count, and issue facts. Do not add findings or change numbers. Do not use Markdown, links, file paths, or narration.\n\n${summary}`;
+        const result = await execFileAsync("opencode", ["run", "--standalone", "--model", "openai/gpt-6.1-sol#medium", "--format", "json", prompt], { cwd: process.cwd(), env: process.env, timeout: 60000, maxBuffer: 2 * 1024 * 1024, windowsHide: true });
+        const polished = cleanCaption(extractTextOutput(result.stdout));
+        if (polished) summary = `${summary}. ${polished}`;
+        else summary = `${summary} (Direct audit mode — AI summary unavailable.)`;
+      } catch {
+        summary = `${summary} (Direct audit mode — AI summary unavailable.)`;
+      }
     }
-
-    let fallbackStdout = "";
-    let fallbackStderr = "";
-    let fallbackError;
-    try {
-      ({ stdout: fallbackStdout, stderr: fallbackStderr } = await execFileAsync("python3", [
-        ".opencode/skills/seo/scripts/audit.py",
-        url,
-        "--output",
-        outFile,
-      ], {
-        cwd: process.cwd(),
-        env: process.env,
-        timeout: 240000,
-        maxBuffer: 2 * 1024 * 1024,
-        windowsHide: true,
-      }));
-    } catch (error) {
-      fallbackError = error;
-      fallbackStdout = typeof error.stdout === "string" ? error.stdout : "";
-      fallbackStderr = typeof error.stderr === "string" ? error.stderr : "";
+    summary = cleanCaption(summary) || "NEXAURA SEO audit report is ready.";
+    const host = new URL(url).hostname.replace(/[^a-z0-9.-]/gi, "-");
+    await telegramCall("sendDocument", { chat_id: chatId, caption: summary }, { path: outFile, name: `nexaura-seo-audit-${host}-${mode}.html`, mime: "text/html" });
+    if (mode === "full_fix" && await exists(fixFile)) {
+      await telegramCall("sendDocument", { chat_id: chatId, caption: `One-prompt SEO fix for ${host} — paste into your coding agent. Also available inside the HTML report with a Copy button.` }, { path: fixFile, name: `nexaura-seo-fix-prompt-${host}.txt`, mime: "text/plain" });
     }
-
-    if (!fallbackError && await reportExists(outFile)) {
-      const summary = cleanTelegramCaption(fallbackStdout);
-      const caption = cleanTelegramCaption(`${summary}${summary ? " " : ""}(Direct audit mode — AI commentary unavailable right now.)`);
-      await telegramCall("sendDocument", { chat_id: chatId, caption }, {
-        path: outFile,
-        name: "nexaura-seo-audit.html",
-      });
-      return;
-    }
-
-    const failure = lastJsonError(`${stdout}\n${fallbackStdout}`, `${stderr}\n${fallbackStderr}`);
-    await sendMessage(chatId, failure);
   } catch (error) {
-    console.error("Audit delivery failed:", error);
-    try {
-      await sendMessage(chatId, `NEXAURA could not complete the audit: ${error.message}`.slice(0, 4000));
-    } catch (telegramError) {
-      console.error("Telegram error delivery failed:", telegramError);
-    }
+    await sendMessage(chatId, conciseError(error));
   } finally {
-    await rm(tempDirectory, { recursive: true, force: true }).catch((error) => {
-      console.error("Temporary report cleanup failed:", error);
-    });
+    if (tempDirectory) await rm(tempDirectory, { recursive: true, force: true }).catch((error) => console.error("Temporary report cleanup failed:", error));
+    activeChats.delete(String(chatId)); activeCount = Math.max(0, activeCount - 1);
   }
 }
 
-app.get("/health", (_request, response) => {
-  response.status(200).type("text/plain").send("ok");
-});
+async function handleMessage(message) {
+  const chatId = message.chat?.id;
+  if (!chatId) return;
+  if (message.text === "/start" || message.text === "/help") {
+    await sendMessage(chatId, "Send a public website URL, then choose Quick Audit, Full Site Audit, or Full Audit + Fix Prompt.");
+    return;
+  }
+  const match = message.text.match(urlPattern);
+  if (!match) { await sendMessage(chatId, "Please send a valid HTTP or HTTPS website URL."); return; }
+  let url;
+  try { url = normalizePublicUrl(match[0].replace(/[),.;!?]+$/, "")); }
+  catch (error) { await sendMessage(chatId, error.message); return; }
+  cleanupPending();
+  const key = randomBytes(6).toString("hex");
+  pending.set(key, { url, chatId, userId: message.from.id, createdAt: Date.now() });
+  await sendMessage(chatId, `Choose an audit mode for ${url}:`, { reply_markup: { inline_keyboard: [[{ text: "⚡ Quick Audit (1–3 min)", callback_data: makeCallbackData("quick", key) }], [{ text: "🔎 Full Site Audit", callback_data: makeCallbackData("full", key) }], [{ text: "🛠️ Full Audit + Fix Prompt", callback_data: makeCallbackData("full_fix", key) }]] } });
+}
 
+async function handleCallback(query) {
+  const userId = query.from?.id;
+  if (!userId || allowedIds.size === 0 || !allowedIds.has(String(userId))) {
+    await telegramCall("answerCallbackQuery", { callback_query_id: query.id, text: "Not authorized." }).catch(() => {});
+    return;
+  }
+  const [, mode, key] = String(query.data || "").match(/^audit:(quick|full|full_fix):([a-f0-9]{12})$/) || [];
+  if (!mode || !key) { await telegramCall("answerCallbackQuery", { callback_query_id: query.id, text: "Invalid selection." }).catch(() => {}); return; }
+  const job = pending.get(key);
+  pending.delete(key);
+  await telegramCall("answerCallbackQuery", { callback_query_id: query.id }).catch(() => {});
+  const chatId = query.message?.chat?.id || job?.chatId;
+  if (!job || Date.now() - job.createdAt > PENDING_TTL) {
+    if (chatId && query.message?.message_id) await telegramCall("editMessageText", { chat_id: chatId, message_id: query.message.message_id, text: "That selection expired. Please resend the website URL.", reply_markup: { inline_keyboard: [] }, link_preview_options: { is_disabled: true } }).catch(() => {});
+    return;
+  }
+  if (String(job.userId) !== String(userId) || String(job.chatId) !== String(chatId)) return;
+  if (activeChats.has(String(chatId)) || activeCount >= 2) {
+    await telegramCall("editMessageText", { chat_id: chatId, message_id: query.message.message_id, text: "An audit is already running for this chat or the service is at capacity. Please wait and resend your URL when ready.", reply_markup: { inline_keyboard: [] }, link_preview_options: { is_disabled: true } }).catch(() => {});
+    return;
+  }
+  const timing = mode === "quick" ? "about 1–3 minutes" : "about 2–5 minutes";
+  await telegramCall("editMessageText", { chat_id: chatId, message_id: query.message.message_id, text: `Starting ${mode.replace("_", " + ")} audit for ${job.url}. Expected time: ${timing}.`, reply_markup: { inline_keyboard: [] }, link_preview_options: { is_disabled: true } }).catch(() => {});
+  void runAudit(job, mode).catch((error) => console.error("Audit job failed:", error));
+}
+
+app.get("/health", (_request, response) => response.status(200).type("text/plain").send("ok"));
 app.post("/webhook", (request, response) => {
   response.sendStatus(200);
-
+  const query = request.body?.callback_query;
+  if (query) { void handleCallback(query).catch((error) => console.error("Callback handler failed:", error)); return; }
   const message = request.body?.message;
   if (!message || typeof message.text !== "string") return;
   if (!message.from?.id || allowedIds.size === 0 || !allowedIds.has(String(message.from.id))) return;
-  void auditMessage(message).catch((error) => console.error("Webhook handler failed:", error));
+  void handleMessage(message).catch((error) => console.error("Message handler failed:", error));
 });
 
 app.listen(port, "0.0.0.0", () => {
   console.log(`NEXAURA SEO Telegram webhook listening on port ${port}`);
   if (!token) console.error("TELEGRAM_BOT_TOKEN is not configured.");
-  if (allowedIds.size === 0) console.error("ALLOWED_TELEGRAM_ID is empty. All Telegram messages will be rejected.");
+  if (!allowedIds.size) console.error("ALLOWED_TELEGRAM_ID is empty. All Telegram messages will be rejected.");
 });
+
+const pendingCleanupTimer = setInterval(cleanupPending, 5 * 60 * 1000);
+pendingCleanupTimer.unref();
